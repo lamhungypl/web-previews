@@ -1,9 +1,11 @@
 import { Expand } from 'lucide-react'
-import { useState } from 'react'
+import { type ReactNode, useState } from 'react'
 
 import { type GalleryItem, ImageGalleryOverlay } from '@/components/ImageGalleryOverlay'
 
 interface ImagePreviewStripProps {
+  /** Extra cell rendered after the image tiles, e.g. a custom result thumbnail. */
+  extra?: ReactNode
   /** Tiles with a null `src` render as disabled placeholders. */
   items: GalleryItem[]
 }
@@ -12,7 +14,7 @@ interface ImagePreviewStripProps {
  * Row of preview thumbnails; clicking one opens the pan/pinch-zoom gallery at
  * that image, with the other previews reachable via prev/next.
  */
-export function ImagePreviewStrip({ items }: ImagePreviewStripProps) {
+export function ImagePreviewStrip({ extra, items }: ImagePreviewStripProps) {
   const openable = items.filter((item): item is { src: string } & GalleryItem =>
     Boolean(item.src),
   )
@@ -64,6 +66,7 @@ export function ImagePreviewStrip({ items }: ImagePreviewStripProps) {
             </div>
           )
         })}
+        {extra}
       </div>
 
       {openIndex !== null ? (

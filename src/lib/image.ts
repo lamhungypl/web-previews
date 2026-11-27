@@ -109,14 +109,59 @@ export async function exportImage({
     sourceHeight = stage.height
   }
 
-  const region: PixelArea = pixelCrop
-    ? {
-        height: Math.max(1, Math.round(pixelCrop.height)),
-        width: Math.max(1, Math.round(pixelCrop.width)),
-        x: Math.round(pixelCrop.x),
-        y: Math.round(pixelCrop.y),
-      }
-    : { height: sourceHeight, width: sourceWidth, x: 0, y: 0 }
+  const region: PixelArea = pixelCrop ?? {
+    height: sourceHeight,
+    width: sourceWidth,
+    x: 0,
+    y: 0,
+  }
+  return await encodeRegion(source, region, format, quality, maxEdge)
+}
+
+interface ExportRegionsOptions {
+  format?: OutputFormat
+  imageSrc: string
+  /** Cap on the longest output edge of each region; preserves aspect ratio. */
+  maxEdge?: number
+  /** 0..1 for lossy formats; ignored for PNG. */
+  quality?: number
+  /** Regions of the source in natural pixels, encoded in order. */
+  regions: PixelArea[]
+}
+
+/**
+ * Encode several regions of one image — the slicer's tiles — decoding the
+ * source once rather than once per tile.
+ */
+export async function exportRegions({
+  format = 'image/jpeg',
+  imageSrc,
+  maxEdge,
+  quality = 0.92,
+  regions,
+}: ExportRegionsOptions): Promise<Blob[]> {
+  const image = await createImage(imageSrc)
+  const blobs: Blob[] = []
+  for (const region of regions) {
+    blobs.push(await encodeRegion(image, region, format, quality, maxEdge))
+  }
+  return blobs
+}
+
+/** Draw one region of `source` onto a fresh canvas (resized) and encode it. */
+async function encodeRegion(
+  source: CanvasImageSource,
+  pixelCrop: PixelArea,
+  format: OutputFormat,
+  quality: number,
+  maxEdge?: number,
+): Promise<Blob> {
+  const region: PixelArea = {
+    height: Math.max(1, Math.round(pixelCrop.height)),
+    width: Math.max(1, Math.round(pixelCrop.width)),
+    x: Math.round(pixelCrop.x),
+    y: Math.round(pixelCrop.y),
+  }
 
   const out = computeOutputSize(region, maxEdge)
   const canvas = document.createElement('canvas')

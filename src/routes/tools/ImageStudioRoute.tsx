@@ -1,9 +1,15 @@
+import { zipSync } from 'fflate'
 import {
   Download,
   FlipHorizontal,
+  Grid3x3,
   ImageIcon,
   Maximize2,
+  Minimize2,
+  Plus,
   RotateCw,
+  Trash2,
+  X,
   ZoomIn,
   ZoomOut,
 } from 'lucide-react'
@@ -19,16 +25,33 @@ import { toast } from 'sonner'
 import { FilePicker } from '@/components/FilePicker'
 import type { GalleryItem } from '@/components/ImageGalleryOverlay'
 import { ImagePreviewStrip } from '@/components/ImagePreviewStrip'
+import { SliceOverlay } from '@/components/SliceOverlay'
+import {
+  SliceResultGrid,
+  SliceResultThumb,
+  type SliceTileResult,
+} from '@/components/SliceResultGrid'
 import { Button } from '@/components/ui/button'
 import {
   computeOutputSize,
   exportImage,
+  exportRegions,
   extensionFor,
   formatBytes,
   type OutputFormat,
   type PixelArea,
   transformImage,
 } from '@/lib/image'
+import {
+  type CutAxis,
+  cutId,
+  type Cuts,
+  EMPTY_CUTS,
+  evenCutLines,
+  sliceGrid,
+  tileLabel,
+  widestGapMidpoint,
+} from '@/lib/slices'
 import { cn } from '@/lib/utils'
 
 import 'react-image-crop/dist/ReactCrop.css'
@@ -49,7 +72,16 @@ const MIN_MAX_EDGE = 16
 /** Quiet period before re-encoding, so dragging a slider doesn't thrash the CPU. */
 const EXPORT_DEBOUNCE_MS = 300
 
-type Region = 'crop' | 'full'
+type Region = 'crop' | 'full' | 'slice'
+
+/** Gap between tiles in the sliced preview, px. */
+const SLICE_PREVIEW_GAP = 8
+
+interface SliceExport {
+  /** Settings these tiles were produced from; see `sliceKey`. */
+  key: string
+  tiles: SliceTileResult[]
+}
 
 interface Natural {
   height: number
@@ -92,15 +124,26 @@ export function ImageStudioRoute() {
   const [result, setResult] = useState<ExportResult | null>(null)
   const [failedKey, setFailedKey] = useState<null | string>(null)
 
+  const [cuts, setCuts] = useState<Cuts>(EMPTY_CUTS)
+  const [selectedCutId, setSelectedCutId] = useState<null | string>(null)
+  const [gridCols, setGridCols] = useState(2)
+  const [gridRows, setGridRows] = useState(2)
+  const [slices, setSlices] = useState<null | SliceExport>(null)
+  /** Sliced result shown as a large grid under the source instead of beside it. */
+  const [sliceExpanded, setSliceExpanded] = useState(false)
+  const [sliceFailedKey, setSliceFailedKey] = useState<null | string>(null)
+
   const imgRef = useRef<HTMLImageElement>(null)
   const srcRef = useRef<null | string>(null)
   const resultUrlRef = useRef<null | string>(null)
+  const sliceUrlsRef = useRef<string[]>([])
 
   // Object URLs outlive React state, so release them on unmount.
   useEffect(() => {
     return () => {
       if (srcRef.current) URL.revokeObjectURL(srcRef.current)
       if (resultUrlRef.current) URL.revokeObjectURL(resultUrlRef.current)
+      sliceUrlsRef.current.forEach((url) => URL.revokeObjectURL(url))
     }
   }, [])
 
@@ -115,6 +158,38 @@ export function ImageStudioRoute() {
     resultUrlRef.current = null
     setResult(null)
     setFailedKey(null)
+    sliceUrlsRef.current.forEach((url) => URL.revokeObjectURL(url))
+    sliceUrlsRef.current = []
+    setSlices(null)
+    setSliceFailedKey(null)
+  }
+
+  function resetCuts() {
+    setCuts(EMPTY_CUTS)
+    setSelectedCutId(null)
+  }
+
+  function applyEvenGrid() {
+    setCuts({ x: evenCutLines(gridCols), y: evenCutLines(gridRows) })
+    setSelectedCutId(null)
+  }
+
+  function addCut(axis: CutAxis) {
+    const line = { id: cutId(), pos: widestGapMidpoint(cuts[axis]) }
+    setCuts({ ...cuts, [axis]: [...cuts[axis], line] })
+    setSelectedCutId(line.id)
+  }
+
+  function setCutPx(axis: CutAxis, id: string, px: number) {
+    if (!natural || !Number.isFinite(px)) return
+    const size = axis === 'x' ? natural.width : natural.height
+    const pos = Math.min(size, Math.max(0, Math.round(px))) / size
+    setCuts({ ...cuts, [axis]: cuts[axis].map((l) => (l.id === id ? { ...l, pos } : l)) })
+  }
+
+  function removeCut(axis: CutAxis, id: string) {
+    setCuts({ ...cuts, [axis]: cuts[axis].filter((l) => l.id !== id) })
+    if (selectedCutId === id) setSelectedCutId(null)
   }
 
   function handleFile(file: File) {
@@ -126,6 +201,7 @@ export function ImageStudioRoute() {
     setCrop(undefined)
     setCompletedCrop(null)
     setDisplayZoom('fit')
+    resetCuts()
   }
 
   function onImageLoad(event: React.SyntheticEvent<HTMLImageElement>) {
@@ -165,6 +241,8 @@ export function ImageStudioRoute() {
       setNatural(null)
       setCrop(undefined)
       setCompletedCrop(null)
+      // Cuts are fractions of the old orientation; they'd land in the wrong place.
+      resetCuts()
     } catch (err) {
       console.error(err)
       toast.error(err instanceof Error ? err.message : 'Transform failed.')
@@ -178,7 +256,7 @@ export function ImageStudioRoute() {
 
   /** Source region in natural pixels — the whole image, or the crop selection. */
   const sourceRegion = useMemo<PixelArea | null>(() => {
-    if (!natural) return null
+    if (!natural || region === 'slice') return null
     if (region === 'full') {
       return { height: natural.height, width: natural.width, x: 0, y: 0 }
     }
@@ -268,14 +346,129 @@ export function ImageStudioRoute() {
     src,
   ])
 
-  function download() {
-    if (!result) return
+  /** Tile grid the cut lines produce, in natural pixels. */
+  const grid = useMemo(
+    () => (natural && region === 'slice' ? sliceGrid(cuts, natural) : null),
+    [cuts, natural, region],
+  )
+
+  const sliceKey =
+    src && grid
+      ? [
+          src,
+          format,
+          quality,
+          maxEdgeValue ?? 0,
+          grid.colWidths.join(','),
+          grid.rowHeights.join(','),
+        ].join('|')
+      : null
+  const slicing =
+    sliceKey !== null && slices?.key !== sliceKey && sliceFailedKey !== sliceKey
+
+  // Re-encode every tile whenever the cuts or the encoding settings change.
+  useEffect(() => {
+    if (!src || !grid || !sliceKey) return
+    if (slices?.key === sliceKey || sliceFailedKey === sliceKey) return
+    let cancelled = false
+    const timer = window.setTimeout(() => {
+      void (async () => {
+        try {
+          const blobs = await exportRegions({
+            format,
+            imageSrc: src,
+            maxEdge: maxEdgeValue,
+            quality,
+            regions: grid.tiles.map((t) => t.area),
+          })
+          if (cancelled) return
+          sliceUrlsRef.current.forEach((url) => URL.revokeObjectURL(url))
+          const tiles = grid.tiles.map((tile, i) => {
+            const size = computeOutputSize(tile.area, maxEdgeValue)
+            return {
+              blob: blobs[i],
+              height: size.height,
+              label: tileLabel(tile, grid),
+              url: URL.createObjectURL(blobs[i]),
+              width: size.width,
+            }
+          })
+          sliceUrlsRef.current = tiles.map((t) => t.url)
+          setSlices({ key: sliceKey, tiles })
+        } catch (err) {
+          if (cancelled) return
+          console.error(err)
+          setSliceFailedKey(sliceKey)
+          toast.error(err instanceof Error ? err.message : 'Slicing failed.')
+        }
+      })()
+    }, EXPORT_DEBOUNCE_MS)
+    return () => {
+      cancelled = true
+      window.clearTimeout(timer)
+    }
+  }, [format, grid, maxEdgeValue, quality, sliceFailedKey, sliceKey, slices?.key, src])
+
+  /** Tiles matching the current cuts; null while they're being re-encoded. */
+  const currentTiles = slices && slices.key === sliceKey ? slices.tiles : null
+  const slicesBytes = currentTiles?.reduce((sum, t) => sum + t.blob.size, 0) ?? 0
+  const sliceMeta = slicing
+    ? 'encoding…'
+    : currentTiles
+      ? `${currentTiles.length} tile${currentTiles.length === 1 ? '' : 's'} · ${formatBytes(slicesBytes)}`
+      : 'export failed'
+
+  function saveBlob(href: string, name: string) {
     const a = document.createElement('a')
-    a.href = result.url
-    a.download = `${fileName}${region === 'crop' ? '-cropped' : ''}.${extensionFor(format)}`
+    a.href = href
+    a.download = name
     document.body.appendChild(a)
     a.click()
     a.remove()
+  }
+
+  function tileFileName(tile: SliceTileResult) {
+    return `${fileName}-${tile.label}.${extensionFor(format)}`
+  }
+
+  async function downloadSlices() {
+    if (!currentTiles) return
+    if (currentTiles.length === 1) {
+      saveBlob(currentTiles[0].url, tileFileName(currentTiles[0]))
+      return
+    }
+    setBusy(true)
+    try {
+      const entries: Record<string, [Uint8Array, { level: 0 }]> = {}
+      for (const tile of currentTiles) {
+        // Already-compressed image data; deflating it again only costs time.
+        entries[tileFileName(tile)] = [
+          new Uint8Array(await tile.blob.arrayBuffer()),
+          { level: 0 },
+        ]
+      }
+      const zip = zipSync(entries)
+      const url = URL.createObjectURL(new Blob([zip], { type: 'application/zip' }))
+      saveBlob(url, `${fileName}-slices.zip`)
+      window.setTimeout(() => URL.revokeObjectURL(url), 1000)
+    } catch (err) {
+      console.error(err)
+      toast.error(err instanceof Error ? err.message : 'Could not build the zip.')
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  function download() {
+    if (region === 'slice') {
+      void downloadSlices()
+      return
+    }
+    if (!result) return
+    saveBlob(
+      result.url,
+      `${fileName}${region === 'crop' ? '-cropped' : ''}.${extensionFor(format)}`,
+    )
   }
 
   if (!src) {
@@ -318,7 +511,7 @@ export function ImageStudioRoute() {
       style={imgStyle}
       className={cn(
         'block select-none',
-        isFit && region === 'full' && 'max-h-[52vh] max-w-full',
+        isFit && region !== 'crop' && 'max-h-[52vh] max-w-full',
       )}
     />
   )
@@ -368,6 +561,18 @@ export function ImageStudioRoute() {
             >
               {image}
             </ReactCrop>
+          ) : region === 'slice' && natural ? (
+            <div className="relative inline-block">
+              {image}
+              <SliceOverlay
+                cuts={cuts}
+                natural={natural}
+                disabled={busy}
+                selectedId={selectedCutId}
+                onSelect={setSelectedCutId}
+                onChange={setCuts}
+              />
+            </div>
           ) : (
             image
           )}
@@ -391,8 +596,34 @@ export function ImageStudioRoute() {
               >
                 Entire image
               </Button>
+              <Button
+                size="sm"
+                variant={region === 'slice' ? 'default' : 'outline'}
+                onClick={() => setRegion('slice')}
+                title="Cut the image into several tiles along cut lines"
+              >
+                Slice
+              </Button>
             </div>
           </FieldGroup>
+
+          {region === 'slice' && natural ? (
+            <SliceControls
+              cuts={cuts}
+              natural={natural}
+              gridCols={gridCols}
+              gridRows={gridRows}
+              selectedId={selectedCutId}
+              onGridCols={setGridCols}
+              onGridRows={setGridRows}
+              onApplyGrid={applyEvenGrid}
+              onAdd={addCut}
+              onClear={resetCuts}
+              onRemove={removeCut}
+              onSelect={setSelectedCutId}
+              onSetPx={setCutPx}
+            />
+          ) : null}
 
           {region === 'crop' ? (
             <FieldGroup label="Aspect">
@@ -530,7 +761,16 @@ export function ImageStudioRoute() {
           </Field>
 
           <p className="text-xs text-muted-foreground">
-            {outputSize ? (
+            {grid ? (
+              <>
+                Output:{' '}
+                <span className="font-mono">
+                  {grid.tiles.length} tile{grid.tiles.length === 1 ? '' : 's'} (
+                  {grid.colWidths.length} × {grid.rowHeights.length})
+                </span>
+                {slicing ? ' · encoding…' : null}
+              </>
+            ) : outputSize ? (
               <>
                 Output:{' '}
                 <span className="font-mono">
@@ -544,9 +784,18 @@ export function ImageStudioRoute() {
           </p>
 
           <div className="mt-auto flex flex-col gap-2">
-            <Button onClick={download} disabled={!result || busy}>
-              <Download /> Download {result ? formatBytes(result.blob.size) : ''}
-            </Button>
+            {region === 'slice' ? (
+              <Button onClick={download} disabled={!currentTiles || busy}>
+                <Download />{' '}
+                {currentTiles && currentTiles.length > 1
+                  ? `Download ${currentTiles.length} tiles (.zip) · ${formatBytes(slicesBytes)}`
+                  : `Download ${currentTiles ? formatBytes(slicesBytes) : ''}`}
+              </Button>
+            ) : (
+              <Button onClick={download} disabled={!result || busy}>
+                <Download /> Download {result ? formatBytes(result.blob.size) : ''}
+              </Button>
+            )}
             <Button
               variant="outline"
               onClick={() => {
@@ -554,6 +803,7 @@ export function ImageStudioRoute() {
                 clearResult()
                 setNatural(null)
                 setCompletedCrop(null)
+                resetCuts()
               }}
             >
               Load another image
@@ -564,13 +814,212 @@ export function ImageStudioRoute() {
 
       <div className="mt-6">
         <h2 className="mb-2 text-sm font-medium">Preview</h2>
-        <ImagePreviewStrip items={previews} />
-        <p className="mt-2 text-xs text-muted-foreground">
-          Click a preview to open the zoomable gallery — drag to pan, pinch or
-          ctrl/⌘-scroll to zoom.
-        </p>
+        {grid && sliceExpanded ? (
+          <>
+            {/* Source stays a small thumbnail; the result gets the full width. */}
+            <ImagePreviewStrip items={[previews[0]]} />
+            <div className="mt-4 mb-2 flex items-center gap-2">
+              <span className="text-xs font-medium">Result</span>
+              <span className="truncate text-xs text-muted-foreground">{sliceMeta}</span>
+              <Button
+                size="sm"
+                variant="ghost"
+                className="ml-auto"
+                onClick={() => setSliceExpanded(false)}
+                title="Back to the side-by-side preview"
+              >
+                <Minimize2 /> Collapse
+              </Button>
+            </div>
+            <SliceResultGrid
+              grid={grid}
+              gap={SLICE_PREVIEW_GAP}
+              tiles={currentTiles}
+              onDownload={(i) => {
+                const tile = currentTiles?.[i]
+                if (tile) saveBlob(tile.url, tileFileName(tile))
+              }}
+            />
+            <p className="mt-2 text-xs text-muted-foreground">
+              Tiles sit where they were cut from. Click one to open the zoomable gallery;
+              hover for its own download button.
+            </p>
+          </>
+        ) : grid ? (
+          <>
+            <ImagePreviewStrip
+              items={[previews[0]]}
+              extra={
+                <SliceResultThumb
+                  grid={grid}
+                  tiles={currentTiles}
+                  meta={sliceMeta}
+                  onExpand={() => setSliceExpanded(true)}
+                />
+              }
+            />
+            <p className="mt-2 text-xs text-muted-foreground">
+              Click the result to expand the tiles into a large grid.
+            </p>
+          </>
+        ) : (
+          <>
+            <ImagePreviewStrip items={previews} />
+            <p className="mt-2 text-xs text-muted-foreground">
+              Click a preview to open the zoomable gallery — drag to pan, pinch or
+              ctrl/⌘-scroll to zoom.
+            </p>
+          </>
+        )}
       </div>
     </ToolShell>
+  )
+}
+
+interface SliceControlsProps {
+  cuts: Cuts
+  gridCols: number
+  gridRows: number
+  natural: Natural
+  onAdd: (axis: CutAxis) => void
+  onApplyGrid: () => void
+  onClear: () => void
+  onGridCols: (n: number) => void
+  onGridRows: (n: number) => void
+  onRemove: (axis: CutAxis, id: string) => void
+  onSelect: (id: null | string) => void
+  onSetPx: (axis: CutAxis, id: string, px: number) => void
+  selectedId: null | string
+}
+
+/** Side-panel half of the slicer: even-grid preset plus per-line coordinates. */
+function SliceControls({
+  cuts,
+  gridCols,
+  gridRows,
+  natural,
+  onAdd,
+  onApplyGrid,
+  onClear,
+  onGridCols,
+  onGridRows,
+  onRemove,
+  onSelect,
+  onSetPx,
+  selectedId,
+}: SliceControlsProps) {
+  const clampCount = (v: string) => Math.min(50, Math.max(1, Math.floor(Number(v) || 1)))
+
+  function renderAxis(axis: CutAxis) {
+    const size = axis === 'x' ? natural.width : natural.height
+    const lines = [...cuts[axis]].sort((a, b) => a.pos - b.pos)
+    if (lines.length === 0) return null
+    return (
+      <div className="flex flex-col gap-1">
+        {lines.map((line, i) => (
+          <div
+            key={line.id}
+            className={cn(
+              'flex items-center gap-1.5 rounded-md px-1 py-0.5',
+              line.id === selectedId && 'bg-sky-500/10 ring-1 ring-sky-500/40',
+            )}
+          >
+            <span className="w-7 font-mono text-xs text-muted-foreground">
+              {axis}
+              {i + 1}
+            </span>
+            <input
+              type="number"
+              min={0}
+              max={size}
+              step={1}
+              aria-label={`${axis === 'x' ? 'Vertical' : 'Horizontal'} cut ${i + 1}, px`}
+              value={Math.round(line.pos * size)}
+              onFocus={() => onSelect(line.id)}
+              onChange={(e) => onSetPx(axis, line.id, Number(e.target.value))}
+              className="h-7 min-w-0 flex-1 rounded-md border bg-background px-2 font-mono text-xs"
+            />
+            <span className="text-xs text-muted-foreground">/ {size}</span>
+            <Button
+              size="icon"
+              variant="ghost"
+              className="size-7"
+              onClick={() => onRemove(axis, line.id)}
+              title="Remove this cut"
+              aria-label={`Remove ${axis}${i + 1}`}
+            >
+              <X />
+            </Button>
+          </div>
+        ))}
+      </div>
+    )
+  }
+
+  return (
+    <>
+      <FieldGroup label="Even grid">
+        <div className="flex items-center gap-1.5">
+          <input
+            type="number"
+            min={1}
+            max={50}
+            value={gridCols}
+            aria-label="Columns"
+            title="Columns"
+            onChange={(e) => onGridCols(clampCount(e.target.value))}
+            className="h-8 w-14 rounded-md border bg-background px-2 text-sm"
+          />
+          <span className="text-muted-foreground">cols ×</span>
+          <input
+            type="number"
+            min={1}
+            max={50}
+            value={gridRows}
+            aria-label="Rows"
+            title="Rows"
+            onChange={(e) => onGridRows(clampCount(e.target.value))}
+            className="h-8 w-14 rounded-md border bg-background px-2 text-sm"
+          />
+          <span className="text-muted-foreground">rows</span>
+          <Button
+            size="sm"
+            variant="outline"
+            onClick={onApplyGrid}
+            title="Replace all cuts"
+          >
+            <Grid3x3 /> Apply
+          </Button>
+        </div>
+      </FieldGroup>
+
+      <FieldGroup label="Cut lines">
+        <div className="flex flex-wrap gap-1">
+          <Button size="sm" variant="outline" onClick={() => onAdd('x')}>
+            <Plus /> Vertical
+          </Button>
+          <Button size="sm" variant="outline" onClick={() => onAdd('y')}>
+            <Plus /> Horizontal
+          </Button>
+          <Button
+            size="sm"
+            variant="ghost"
+            onClick={onClear}
+            disabled={cuts.x.length + cuts.y.length === 0}
+            title="Remove every cut"
+          >
+            <Trash2 /> Clear
+          </Button>
+        </div>
+        {renderAxis('x')}
+        {renderAxis('y')}
+        <p className="text-xs text-muted-foreground">
+          Drag lines on the image. Double-click adds a vertical cut, Shift + double-click
+          a horizontal one. Arrow keys nudge the selected line (Shift ×10); Delete removes
+          it.
+        </p>
+      </FieldGroup>
+    </>
   )
 }
 
