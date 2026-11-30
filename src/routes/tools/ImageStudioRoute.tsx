@@ -114,7 +114,7 @@ export function ImageStudioRoute() {
   const [completedCrop, setCompletedCrop] = useState<PercentCrop | null>(null)
   const [aspect, setAspect] = useState<number | undefined>(1)
 
-  const [format, setFormat] = useState<OutputFormat>('image/jpeg')
+  const [format, setFormat] = useState<OutputFormat>('image/png')
   const [quality, setQuality] = useState(0.92)
   const [maxEdge, setMaxEdge] = useState<'' | number>('')
 
